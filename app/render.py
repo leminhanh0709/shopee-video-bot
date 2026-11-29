@@ -71,6 +71,8 @@ def _base(src, plan, out, seed):
     _run(["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-filter_complex", ";".join(chain),
           "-map", "[v]", "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", out])
 
+    plan["_ymap"] = [z, hc, off]           # lets sub mode place text over any source position
+
     def y_out(yn):  # map a source y (0..1) to output pixels
         return ((yn - 0.5) * z + 0.5) * hc + off
     bands = [(y_out(b["y_top"]), y_out(b["y_bottom"])) for b in plan["text_bands"]]
