@@ -83,3 +83,84 @@ def _size(path):
     from PIL import Image
     with Image.open(path) as im:
         return im.size
+
+
+# ---------------- sub mode: READ the burned-in Chinese subtitles (text + timing) ----------------
+def read_subs(src, workdir, end_cut, fps=3.0, width=640):
+    """Dense OCR to get what the foreign text says and when.
+    Returns cues sorted by time: [{"start", "end", "zh", "y_top", "y_bottom", "line_h"}] (y in 0..1 of frame).
+    Lines stacked right above each other in one frame are joined into one block (2-line subtitles)."""
+    import difflib
+    from collections import Counter
+    d = os.path.join(workdir, "ocr_sub")
+    os.makedirs(d, exist_ok=True)
+    for f in os.listdir(d):
+        os.remove(os.path.join(d, f))
+    step = 1.0 / fps
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-t", f"{end_cut:.3f}", "-i", src,
+                    "-vf", f"fps={fps},scale={width}:-2", "-q:v", "3", os.path.join(d, "f%04d.jpg")], check=True)
+    files = sorted(f for f in os.listdir(d) if f.endswith(".jpg"))
+    eng = _ocr()
+    frames = []                                      # per frame: list of blocks
+    for i, f in enumerate(files):
+        p = os.path.join(d, f)
+        res, _ = eng(p)
+        w, h = _size(p)
+        lines = []
+        for box, txt, score in (res or []):
+            if float(score) < 0.5 or not FOREIGN.search(txt):
+                continue
+            ys = [pt[1] / h for pt in box]; xs = [pt[0] / w for pt in box]
+            lines.append({"y0": min(ys), "y1": max(ys), "x0": min(xs), "x1": max(xs), "txt": txt.strip()})
+        lines.sort(key=lambda l: l["y0"])
+        blocks = []
+        for l in lines:
+            lh = l["y1"] - l["y0"]
+            b = blocks[-1] if blocks else None
+            if (b and l["y0"] - b["y1"] <= 0.6 * lh and abs(b["lh"] - lh) <= 0.4 * lh
+                    and min(b["x1"], l["x1"]) > max(b["x0"], l["x0"])):
+                b["y1"] = l["y1"]; b["x0"] = min(b["x0"], l["x0"]); b["x1"] = max(b["x1"], l["x1"])
+                b["txt"] += " " + l["txt"]
+            else:
+                blocks.append(dict(l, lh=lh))
+        frames.append(((i + 0.5) * step, blocks))
+
+    # track each screen position over time and cut it into cues whenever the text changes
+    tracks = []                                      # {"yb", "lh", "cur": cue or None, "miss": int}
+    cues = []
+
+    def close(tr):
+        c = tr["cur"]
+        if c:
+            txt = Counter(c["texts"]).most_common(1)[0][0]
+            cues.append({"start": round(max(0.0, c["t0"] - step / 2), 2), "end": round(min(end_cut, c["t1"] + step / 2), 2),
+                         "zh": txt, "y_top": c["y0"], "y_bottom": c["y1"], "line_h": tr["lh"]})
+        tr["cur"] = None
+
+    for t, blocks in frames:
+        seen = set()
+        for b in blocks:
+            tr = next((x for x in tracks if id(x) not in seen and abs(x["yb"] - b["y1"]) <= 0.025
+                       and abs(x["lh"] - b["lh"]) <= 0.03), None)
+            if tr is None:
+                tr = {"yb": b["y1"], "lh": b["lh"], "cur": None, "miss": 0}
+                tracks.append(tr)
+            seen.add(id(tr))
+            tr["miss"] = 0
+            c = tr["cur"]
+            if c and difflib.SequenceMatcher(None, c["texts"][-1], b["txt"]).ratio() >= 0.55:
+                c["t1"] = t; c["texts"].append(b["txt"])
+                c["y0"] = min(c["y0"], b["y0"]); c["y1"] = max(c["y1"], b["y1"])
+            else:
+                close(tr)
+                tr["cur"] = {"t0": t, "t1": t, "texts": [b["txt"]], "y0": b["y0"], "y1": b["y1"]}
+        for tr in tracks:
+            if id(tr) not in seen and tr["cur"]:
+                tr["miss"] += 1
+                if tr["miss"] > 1:                   # allow one missed frame (OCR blink)
+                    close(tr)
+    for tr in tracks:
+        close(tr)
+    cues = [c for c in cues if c["end"] - c["start"] >= 0.3]
+    cues.sort(key=lambda c: (c["start"], c["y_top"]))
+    return cues
