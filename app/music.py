@@ -12,10 +12,10 @@ SWAP = "__swap__"          # rewrite_note value meaning "just pick another track
 
 
 def mode_from_name(name):
-    """'video_nhac_xxx' -> music, 'video_voice_xxx' -> voice, nothing -> voice."""
+    """'video_nhac_xxx' -> music, 'video_sub_xxx' -> sub, 'video_voice_xxx' -> voice, nothing -> voice."""
     for t in drive.name_tokens(name):
         if t.lower() in drive.MODE_WORDS:
-            return "music" if t.lower() == "nhac" else "voice"
+            return {"nhac": "music", "sub": "sub"}.get(t.lower(), "voice")
     return "voice"
 
 
