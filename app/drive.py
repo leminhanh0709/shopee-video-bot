@@ -55,7 +55,7 @@ def move(file_id, to_folder):
 MAX_LINKS = 3
 
 
-MODE_WORDS = ("nhac", "voice")
+MODE_WORDS = ("nhac", "voice", "sub")
 
 
 def name_tokens(name):
@@ -66,7 +66,7 @@ def name_tokens(name):
 def product_link_from(name, description=""):
     """Find up to 3 Shopee links.
     1) full links in the Drive file description, else
-    2) new naming rule:  <tên>_<nhac|voice>_<mã1>_<mã2>_<mã3>.mp4  -> codes AFTER the mode word, else
+    2) new naming rule:  <tên>_<nhac|voice|sub>_<mã1>_<mã2>_<mã3>.mp4  -> codes AFTER the mode word, else
     3) old naming rule:  <tên>__<mã1>__<mã2>.mp4
     Returns the links joined by newlines, or None."""
     links = re.findall(r"https?://\S*shopee\S+", description or "")
