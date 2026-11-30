@@ -2,6 +2,7 @@
 translate them, hide the Chinese text and put the Vietnamese line in the same place at the same time."""
 import json
 import os
+import re
 import subprocess
 
 import anthropic
@@ -16,18 +17,19 @@ YÊU CẦU:
 - Dịch tự nhiên như người Việt nói, câu ngắn gọn, dễ đọc kịp trong thời gian dòng đó hiện. Không dịch word-by-word.
 - Giữ đúng ý và đúng thông tin kỹ thuật (định lượng, thời gian, nhiệt độ, số liệu). Không thêm công dụng, không thêm lời quảng cáo.
 - Đơn vị đổi sang kiểu Việt (克 -> g, 毫升 -> ml, 分钟 -> phút).
-- Để "vi" là chuỗi rỗng cho những dòng KHÔNG phải lời thoại/phụ đề: tên tài khoản, @id, watermark, tên app (抖音...), chữ in trên bao bì sản phẩm, chữ rác do OCR đọc nhầm.
+- Để TRỐNG bản dịch cho những dòng KHÔNG phải lời thoại/phụ đề: tên tài khoản, @id, watermark, tên app (抖音...), chữ in trên bao bì sản phẩm, chữ rác do OCR đọc nhầm.
 - Dòng tiêu đề lớn (nếu có) thì dịch thành tiêu đề tiếng Việt ngắn, hấp dẫn.
 {extra}
 Các dòng (theo thứ tự thời gian):
 {cues}
 
-Chỉ trả về đúng 1 khối JSON, không giải thích, theo mẫu:
-{{
- "summary": "tóm tắt nội dung video 1 câu",
- "lines": [{{"i": 0, "vi": "..."}}],
- "post_caption": "caption bài đăng Facebook 1-2 câu, giọng chia sẻ mẹo tự nhiên, không chèn link, kèm 3-5 hashtag tiếng Việt"
-}}"""
+Trả lời ĐÚNG theo định dạng dưới đây, không giải thích gì thêm, mỗi dòng sub một dòng "số|bản dịch"
+(để trống phía sau dấu | nếu dòng đó không cần dịch):
+TOMTAT: tóm tắt nội dung video 1 câu
+CAPTION: caption bài đăng Facebook 1-2 câu trên 1 dòng, giọng chia sẻ mẹo tự nhiên, không chèn link, kèm 3-5 hashtag tiếng Việt
+0|bản dịch dòng 0
+1|bản dịch dòng 1
+..."""
 
 
 def translate(cues, rewrite_note=None, previous=None):
@@ -42,14 +44,28 @@ def translate(cues, rewrite_note=None, previous=None):
     elif previous:
         extra += "Hãy dịch lại theo cách khác, tự nhiên và cuốn hơn bản trước.\n"
     client = anthropic.Anthropic(api_key=config.ANTHROPIC_API_KEY)
-    msg = client.messages.create(model=config.CLAUDE_MODEL, max_tokens=4000,
-                                 messages=[{"role": "user", "content": PROMPT.format(extra=extra, cues=rows)}])
-    text = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
-    data = claude_script._parse_json(text)
-    vi = {int(x["i"]): (x.get("vi") or "").strip() for x in data.get("lines", []) if str(x.get("i", "")).isdigit()}
+    prompt = PROMPT.format(extra=extra, cues=rows)
+    for attempt in range(2):                      # plain "number|text" lines: quotes/symbols can't break it
+        msg = client.messages.create(model=config.CLAUDE_MODEL, max_tokens=16000,
+                                     messages=[{"role": "user", "content": prompt}])
+        text = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
+        vi, caption, summary = {}, "", ""
+        for line in text.splitlines():
+            line = line.strip()
+            m = re.match(r"^(\d+)\s*[|｜]\s*(.*)$", line)
+            if m:
+                vi[int(m.group(1))] = m.group(2).strip()
+            elif line.upper().startswith("CAPTION:"):
+                caption = line.split(":", 1)[1].strip()
+            elif line.upper().startswith("TOMTAT:"):
+                summary = line.split(":", 1)[1].strip()
+        if vi:
+            break
+    if not vi:
+        raise RuntimeError("Claude dịch sub không ra kết quả, bấm Thử lại giúp tao")
     for i, c in enumerate(cues):
         c["vi"] = vi.get(i, "")
-    return cues, (data.get("post_caption") or "").strip(), (data.get("summary") or "").strip()
+    return cues, caption, summary
 
 
 # ---------------- render ----------------
