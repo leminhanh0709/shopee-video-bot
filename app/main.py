@@ -56,6 +56,23 @@ def fetch_src(job, src):
     os.replace(part, src)
 
 
+def send_preview(job, out, d, link):
+    """Send the finished video to Telegram. Uploads from Railway sometimes stall: retry, and if it still
+    fails don't throw the finished video away - send the Drive link instead (the video is already there)."""
+    preview = render.telegram_preview(out, d)
+    cap = f"🎬 #{job['id']} · {job['name']}"
+    last = None
+    for attempt in range(3):
+        try:
+            return tg.send_video(preview, cap, None)
+        except Exception as e:
+            last = e
+            log(job["id"], f"send video to Telegram failed (try {attempt + 1}):", e)
+            time.sleep(15)
+    tg.send_text(f"{cap}\n⚠️ Gửi video qua Telegram bị lỗi mạng ({str(last)[:120]}).\n"
+                 f"Video đã làm xong, xem trên Drive: {link or 'thư mục Thành phẩm'}")
+
+
 def cleanup():
     """Remove whole job folders that are no longer needed (posted/approved/rejected, old failures)."""
     freed = 0
@@ -150,13 +167,12 @@ def process_music(job):
     music.render_video(src, plan, d, out, music.track_file({"id": plan["track_id"], "name": plan["track_name"]}),
                        seed=jid * 100 + (job["attempts"] or 0))
     name = re.sub(r"\.[A-Za-z0-9]+$", "", job["name"]) + f"__nhac_v{(job['attempts'] or 0) + 1}.mp4"
-    out_id, _ = drive.upload(out, name, config.DRIVE_OUTPUT_FOLDER_ID, description=job["product_link"] or "")
+    out_id, out_link = drive.upload(out, name, config.DRIVE_OUTPUT_FOLDER_ID, description=job["product_link"] or "")
     try:
         drive.move(job["drive_file_id"], config.DRIVE_SOURCE_DONE_FOLDER_ID)
     except Exception as e:
         log(jid, "move source failed (ignored):", e)
-    preview = render.telegram_preview(out, d)
-    tg.send_video(preview, f"🎬 #{jid} · {job['name']}", None)
+    send_preview(job, out, d, out_link)
     msg = tg.send_text(music.caption(job, plan), markup=music.buttons(jid))
     db.update(jid, status="waiting_approval", script=plan, output_path=out, output_drive_id=out_id,
               tg_message_id=msg["message_id"] if msg else None, rewrite_note=None, error=None)
@@ -199,13 +215,12 @@ def process_sub(job):
     out = os.path.join(d, "final.mp4")
     vietsub.render_video(src, plan, d, out, seed=jid * 100 + (job["attempts"] or 0))
     name = re.sub(r"\.[A-Za-z0-9]+$", "", job["name"]) + f"__sub_v{(job['attempts'] or 0) + 1}.mp4"
-    out_id, _ = drive.upload(out, name, config.DRIVE_OUTPUT_FOLDER_ID, description=job["product_link"] or "")
+    out_id, out_link = drive.upload(out, name, config.DRIVE_OUTPUT_FOLDER_ID, description=job["product_link"] or "")
     try:
         drive.move(job["drive_file_id"], config.DRIVE_SOURCE_DONE_FOLDER_ID)
     except Exception as e:
         log(jid, "move source failed (ignored):", e)
-    preview = render.telegram_preview(out, d)
-    tg.send_video(preview, f"🎬 #{jid} · {job['name']}", None)
+    send_preview(job, out, d, out_link)
     msg = tg.send_text(vietsub.caption(job, plan), markup=vietsub.buttons(jid))
     db.update(jid, status="waiting_approval", script=plan, output_path=out, output_drive_id=out_id,
               tg_message_id=msg["message_id"] if msg else None, rewrite_note=None, error=None)
@@ -248,13 +263,12 @@ def process_voice(job):
     step(job, "lồng tiếng và dựng video")
     render.render(src, plan, d, out, seed=jid * 100 + (job["attempts"] or 0))
     name = re.sub(r"\.[A-Za-z0-9]+$", "", job["name"]) + f"__vi_v{(job['attempts'] or 0) + 1}.mp4"
-    out_id, _ = drive.upload(out, name, config.DRIVE_OUTPUT_FOLDER_ID, description=job["product_link"] or "")
+    out_id, out_link = drive.upload(out, name, config.DRIVE_OUTPUT_FOLDER_ID, description=job["product_link"] or "")
     try:
         drive.move(job["drive_file_id"], config.DRIVE_SOURCE_DONE_FOLDER_ID)
     except Exception as e:
         log(jid, "move source failed (ignored):", e)
-    preview = render.telegram_preview(out, d)
-    tg.send_video(preview, f"🎬 #{jid} · {job['name']}", None)
+    send_preview(job, out, d, out_link)
     msg = tg.send_text(caption_for(job, plan), markup=tg.buttons(jid))
     msg_id = msg["message_id"] if msg else None
     db.update(jid, status="waiting_approval", script=plan, output_path=out, output_drive_id=out_id,
