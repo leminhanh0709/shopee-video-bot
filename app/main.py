@@ -22,6 +22,49 @@ def job_dir(job_id):
     return d
 
 
+# ---------------- disk cleanup (Railway volume is small) ----------------
+TEMP = ("ocr", "ocr_sub", "frames", "base.mp4", "cut.mp4", "preview.mp4", "mix.f32")
+FAILED_KEEP = 2 * 86400          # failed jobs keep their source 2 days so "Thử lại" doesn't re-download
+
+
+def tidy(d):
+    """Delete working files once a video is made; keep src.mp4 (for rewrite/swap) and final.mp4 (to post)."""
+    for name in TEMP:
+        p = os.path.join(d, name)
+        if os.path.isdir(p):
+            shutil.rmtree(p, ignore_errors=True)
+        elif os.path.exists(p):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
+def cleanup():
+    """Remove whole job folders that are no longer needed (posted/approved/rejected, old failures)."""
+    freed = 0
+    for name in os.listdir(config.WORK_DIR):
+        m = re.fullmatch(r"job(\d+)", name)
+        d = os.path.join(config.WORK_DIR, name)
+        if not m or not os.path.isdir(d):
+            continue
+        try:
+            job = db.get(int(m.group(1)))
+            done = not job or job["status"] in ("approved", "posted", "rejected")
+            old_fail = job and job["status"] == "failed" and time.time() - (job["updated_at"] or 0) > FAILED_KEEP
+            size = sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(d) for f in fs)
+            if done or old_fail:
+                shutil.rmtree(d, ignore_errors=True)
+            else:
+                tidy(d)
+            freed += size - (sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(d) for f in fs)
+                             if os.path.isdir(d) else 0)
+        except Exception as e:
+            log("cleanup", name, "failed:", e)
+    if freed:
+        log(f"cleanup freed {freed / 1e6:.0f} MB")
+
+
 # ---------------- Drive watcher ----------------
 def scan_drive():
     for f in drive.list_inbox():
@@ -128,10 +171,8 @@ def process_sub(job):
         plan = {"mode": "sub", "end_cut": dur, "text_bands": [], "flip_safe": False}
         step(job, "tìm chữ nước ngoài để che")
         try:
-            bands, title_t = textdetect.detect(src, d, dur)
-            if title_t and title_t < dur:
-                plan["end_cut"] = title_t           # cut the ending title/recipe card
-            plan["text_bands"] = bands
+            bands, _ = textdetect.detect(src, d, dur)   # sub mode keeps the whole video: no "title card" cut
+            plan["text_bands"] = bands                  # (a fixed notice + 2-line caption looked like a card)
         except Exception as e:
             log(jid, "OCR failed:", e)
         step(job, "đọc sub tiếng Trung")
@@ -160,10 +201,17 @@ def process_sub(job):
 
 
 def process(job):
-    if job.get("mode") == "music":
-        return process_music(job)
-    if job.get("mode") == "sub":
-        return process_sub(job)
+    try:
+        if job.get("mode") == "music":
+            return process_music(job)
+        if job.get("mode") == "sub":
+            return process_sub(job)
+        return process_voice(job)
+    finally:
+        tidy(job_dir(job["id"]))                    # success or failure: drop the big temporary files
+
+
+def process_voice(job):
     jid = job["id"]
     db.update(jid, status="processing", attempts=(job["attempts"] or 0) + 1)
     tg.send_text(f"⏳ Bắt đầu làm video #{jid} ({job['name']}). Khoảng 5–10 phút.")
@@ -206,8 +254,12 @@ def process(job):
 
 def worker():
     last_scan = 0
+    last_clean = time.time()
     while True:
         try:
+            if time.time() - last_clean > 3600:
+                last_clean = time.time()
+                cleanup()
             if time.time() - last_scan > config.DRIVE_POLL_SECONDS:
                 last_scan = time.time()
                 scan_drive()
@@ -415,6 +467,10 @@ def listener():
 
 def main():
     db.init()
+    try:
+        cleanup()                                   # frees space first, in case the volume is full
+    except Exception as e:
+        log("cleanup failed:", e)
     db.reset_stuck()
     log("bot started · TTS:", config.TTS_PROVIDER, "· model:", config.CLAUDE_MODEL, "· FB:", config.FB_ENABLED)
     tg.send_text("🤖 Bot video Shopee đã khởi động.")
