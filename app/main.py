@@ -40,6 +40,22 @@ def tidy(d):
                 pass
 
 
+def fetch_src(job, src):
+    """Download the source video, unless a COMPLETE copy is already there. Downloads go to a .part file
+    first, so a download cut off (disk full, restart) can never leave a broken src.mp4 behind."""
+    if os.path.exists(src):
+        try:
+            claude_script.probe_duration(src)
+            return
+        except Exception:
+            log(job["id"], "src.mp4 broken, downloading again")
+            os.remove(src)
+    step(job, "tải video từ Drive")
+    part = src + ".part"
+    drive.download(job["drive_file_id"], part)
+    os.replace(part, src)
+
+
 def cleanup():
     """Remove whole job folders that are no longer needed (posted/approved/rejected, old failures)."""
     freed = 0
@@ -106,8 +122,7 @@ def process_music(job):
     src = os.path.join(d, "src.mp4")
     if not os.path.exists(src):
         tg.send_text(f"⏳ Bắt đầu làm video #{jid} ({job['name']}) – chế độ nhạc. Khoảng 3–5 phút.")
-        step(job, "tải video từ Drive")
-        drive.download(job["drive_file_id"], src)
+    fetch_src(job, src)
     if not config.DRIVE_MUSIC_FOLDER_ID:
         raise RuntimeError("Chưa có DRIVE_MUSIC_FOLDER_ID (thư mục kho nhạc) trong Variables trên Railway")
     tracks = music.library()
@@ -157,9 +172,7 @@ def process_sub(job):
     previous = json.loads(job["script_json"]) if job.get("script_json") else None
     if not previous:
         tg.send_text(f"⏳ Bắt đầu làm video #{jid} ({job['name']}) – chế độ sub. Khoảng 5–8 phút.")
-    if not os.path.exists(src):
-        step(job, "tải video từ Drive")
-        drive.download(job["drive_file_id"], src)
+    fetch_src(job, src)
     if previous:                                    # "Sửa sub": reuse what OCR read, only translate again
         plan = previous
         old = [dict(c) for c in plan["cues"]]
@@ -217,9 +230,7 @@ def process_voice(job):
     tg.send_text(f"⏳ Bắt đầu làm video #{jid} ({job['name']}). Khoảng 5–10 phút.")
     d = job_dir(jid)
     src = os.path.join(d, "src.mp4")
-    if not os.path.exists(src):
-        step(job, "tải video từ Drive")
-        drive.download(job["drive_file_id"], src)
+    fetch_src(job, src)
     previous = json.loads(job["script_json"]) if job.get("script_json") else None
     step(job, "Claude viết thoại")
     plan = claude_script.write_script(src, d, rewrite_note=job.get("rewrite_note"), previous=previous)
