@@ -4,6 +4,8 @@ lays the music under the video (original sound muted)."""
 import json
 import os
 import random
+import re
+import unicodedata
 
 from . import config, drive, render
 
@@ -17,6 +19,33 @@ def mode_from_name(name):
         if t.lower() in drive.MODE_WORDS:
             return {"nhac": "music", "sub": "sub"}.get(t.lower(), "voice")
     return "voice"
+
+
+def _norm(text):
+    """'Nhạc Hài' -> 'nhachai' (no accents, lowercase, letters/digits only)."""
+    t = unicodedata.normalize("NFD", text.replace("đ", "d").replace("Đ", "D"))
+    return re.sub(r"[^a-z0-9]", "", "".join(c for c in t if unicodedata.category(c) != "Mn").lower())
+
+
+def style_from_name(name):
+    """'video_nhac_hai_60SJhy1h9E.mp4' -> 'hai'. The word right after 'nhac' is a music style when it is
+    plain lowercase letters (Shopee codes always have digits/capitals). None = pick from the whole library."""
+    toks = drive.name_tokens(name)
+    for i, t in enumerate(toks[:-1]):
+        if t.lower() == "nhac" and re.fullmatch(r"[a-z]+", toks[i + 1]):
+            return toks[i + 1]
+    return None
+
+
+def for_style(tracks, style):
+    """Tracks from the sub-folder matching the style ('hai' matches folders 'hai', 'Hài', 'Nhạc hài'...)."""
+    if not style:
+        return tracks
+    return [t for t in tracks if t["mood"] != "chung" and (_norm(t["mood"]) == style or _norm(t["mood"]).endswith(style))]
+
+
+def folders(tracks):
+    return sorted({t["mood"] for t in tracks if t["mood"] != "chung"})
 
 
 # ---------------- library on Drive ----------------
@@ -99,8 +128,8 @@ def caption(job, plan):
     lines = [f"🎬 #{job['id']} · {job['name']}  (chế độ nhạc)",
              "🔗 Link:" + ("\n" + "\n".join(f"  • {l}" for l in links.splitlines()) if links
                           else " CHƯA CÓ – reply tin này bằng link Shopee (tối đa 3, mỗi link 1 dòng)"),
-             f"🎵 Nhạc: {plan['track_name']}",
+             f"🎵 Nhạc{' (' + plan['style'] + ')' if plan.get('style') else ''}: {plan['track_name']}",
              "📝 Caption: " + (plan.get("post_caption") or "chưa có – reply tin này bằng caption muốn đăng"),
              "",
-             "Bấm 🎵 Đổi nhạc để lấy bài ngẫu nhiên khác trong kho (không lặp bài đã dùng)."]
+             "Bấm 🎵 Đổi nhạc để lấy bài ngẫu nhiên khác (cùng thư mục nhạc, không lặp bài đã dùng)."]
     return "\n".join(lines)
