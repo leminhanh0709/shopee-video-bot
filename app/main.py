@@ -142,9 +142,15 @@ def process_music(job):
     fetch_src(job, src)
     if not config.DRIVE_MUSIC_FOLDER_ID:
         raise RuntimeError("Chưa có DRIVE_MUSIC_FOLDER_ID (thư mục kho nhạc) trong Variables trên Railway")
-    tracks = music.library()
-    if not tracks:
+    library = music.library()
+    if not library:
         raise RuntimeError("Thư mục kho nhạc trên Drive chưa có bài nhạc nào")
+    style = music.style_from_name(job["name"])
+    tracks = music.for_style(library, style)
+    if not tracks:
+        have = ", ".join(music.folders(library)) or "chưa có thư mục con nào"
+        raise RuntimeError(f"Không thấy thư mục nhạc '{style}' (hoặc thư mục đó chưa có bài nào) trong kho nhạc. "
+                           f"Các thư mục đang có: {have}. Tạo thư mục rồi bấm Thử lại.")
     previous = json.loads(job["script_json"]) if job.get("script_json") else None
     if previous:                                    # "Đổi nhạc": reuse text detection, new random track
         step(job, "đổi bài nhạc khác")
@@ -153,7 +159,7 @@ def process_music(job):
     else:
         dur = claude_script.probe_duration(src)
         plan = {"mode": "music", "end_cut": dur, "text_bands": [], "flip_safe": False, "music_history": [],
-                **music.pick(tracks)}
+                "style": style, **music.pick(tracks)}
         step(job, "tìm chữ nước ngoài để che")
         try:
             bands, title_t = textdetect.detect(src, d, dur)
