@@ -76,6 +76,8 @@ def product_link_from(name, description=""):
         mode_at = next((i for i, t in enumerate(low) if t in MODE_WORDS), None)
         if mode_at is not None:
             codes = toks[mode_at + 1:]
+            if low[mode_at] == "nhac" and codes and re.fullmatch(r"[a-z]+", codes[0]):
+                codes = codes[1:]                    # music style word (hai, ngau...), not a link code
         else:
             stem = re.sub(r"\.[A-Za-z0-9]+$", "", name)
             codes = stem.split("__")[1:]
