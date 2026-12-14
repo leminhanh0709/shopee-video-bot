@@ -7,7 +7,7 @@ import threading
 import time
 import traceback
 
-from . import claude_script, config, db, drive, dub, facebook, listen, music, render, textdetect, vietsub, telegram_bot as tg
+from . import claude_script, config, db, drive, dub, facebook, listen, music, render, textdetect, thumb, vietsub, telegram_bot as tg
 
 URL_RE = re.compile(r"https?://\S+")
 
@@ -54,6 +54,45 @@ def fetch_src(job, src):
     part = src + ".part"
     drive.download(job["drive_file_id"], part)
     os.replace(part, src)
+
+
+THUMB_HELP = "Bấm 🖼 Đổi ảnh để lấy khung hình khác · reply ảnh này bằng  thumb: chữ mới  để đổi chữ."
+
+
+def thumb_context(plan):
+    if plan.get("segments"):                                       # voice mode script
+        return " ".join([plan.get("headline", "")] + [s["voice"] for s in plan["segments"]])
+    if plan.get("cues"):                                           # sub / long
+        return (plan.get("summary", "") + " | " + " / ".join(c["vi"] for c in plan["cues"] if c.get("vi")))
+    return plan.get("post_caption", "")                            # music: only the owner's caption, if any
+
+
+def send_thumb(job, plan, src, d, fresh=False):
+    """Make (or re-draw) the cover image and send it to Telegram. Never fails the video."""
+    if not config.THUMB_ENABLED:
+        return
+    try:
+        if fresh or not plan.get("thumb"):
+            step(job, "làm thumbnail")
+            path = thumb.make(src, plan, d, thumb_context(plan))
+        else:
+            path = thumb.redraw(src, plan, d)
+        res = tg.send_photo(path, f"🖼 Thumbnail #{job['id']}: {plan['thumb']['text']}\n{THUMB_HELP}",
+                            json.dumps({"inline_keyboard": [[{"text": "🖼 Đổi ảnh", "callback_data": f"th:{job['id']}"}]]}))
+        plan["thumb"]["msg"] = res["message_id"]
+    except Exception as e:
+        traceback.print_exc()
+        log(job["id"], "thumbnail failed (ignored):", e)
+
+
+def job_by_thumb_msg(msg_id):
+    for j in db.with_status("waiting_approval"):
+        try:
+            if json.loads(j["script_json"] or "{}").get("thumb", {}).get("msg") == msg_id:
+                return j
+        except Exception:
+            pass
+    return None
 
 
 def send_preview(job, out, d, link):
@@ -180,6 +219,7 @@ def process_music(job):
         log(jid, "move source failed (ignored):", e)
     send_preview(job, out, d, out_link)
     msg = tg.send_text(music.caption(job, plan), markup=music.buttons(jid))
+    send_thumb(job, plan, src, d)
     db.update(jid, status="waiting_approval", script=plan, output_path=out, output_drive_id=out_id,
               tg_message_id=msg["message_id"] if msg else None, rewrite_note=None, error=None)
     CURRENT.update(job=None, step="")
@@ -289,6 +329,7 @@ def process_sub(job, kind="sub"):
         log(jid, "move source failed (ignored):", e)
     send_preview(job, out, d, out_link)
     msg = send_long(mod.caption(job, plan), mod.buttons(jid))
+    send_thumb(job, plan, src, d)
     db.update(jid, status="waiting_approval", script=plan, output_path=out, output_drive_id=out_id,
               tg_message_id=msg["message_id"] if msg else None, rewrite_note=None, error=None)
     CURRENT.update(job=None, step="")
@@ -339,6 +380,7 @@ def process_voice(job):
         log(jid, "move source failed (ignored):", e)
     send_preview(job, out, d, out_link)
     msg = tg.send_text(caption_for(job, plan), markup=tg.buttons(jid))
+    send_thumb(job, plan, src, d)
     msg_id = msg["message_id"] if msg else None
     db.update(jid, status="waiting_approval", script=plan, output_path=out, output_drive_id=out_id,
               tg_message_id=msg_id, rewrite_note=None, error=None)
@@ -390,7 +432,8 @@ def approve(job):
         return
     tg.send_text("⏳ Đang đăng lên fanpage...", reply_to=job["tg_message_id"])
     plan = json.loads(job["script_json"])
-    vid, _, url = facebook.publish(job["output_path"], plan.get("post_caption", ""), job["product_link"])
+    th = os.path.join(job_dir(jid), "thumb.jpg") if plan.get("thumb") else None
+    vid, _, url = facebook.publish(job["output_path"], plan.get("post_caption", ""), job["product_link"], th)
     db.update(jid, status="posted", fb_post_id=vid)
     tg.send_text(f"🎉 Đã đăng và comment link: {url}", reply_to=job["tg_message_id"])
     shutil.rmtree(job_dir(jid), ignore_errors=True)
@@ -500,6 +543,14 @@ def handle_callback(cb):
         tg.clear_buttons(job["tg_message_id"])
         db.update(job["id"], status="queued", rewrite_note=music.SWAP)
         tg.send_text(f"🎵 Đang đổi bài nhạc khác cho video #{job['id']}, khoảng 2–3 phút.", reply_to=job["tg_message_id"])
+    elif action == "th" and job["status"] == "waiting_approval":
+        tg.answer(cb["id"], "Đang đổi ảnh")
+        plan = json.loads(job["script_json"])
+        src = os.path.join(job_dir(job["id"]), "src.mp4")
+        if plan.get("thumb") and os.path.exists(src):
+            plan["thumb"]["idx"] += 1
+            send_thumb(job, plan, src, job_dir(job["id"]))
+            db.update(job["id"], script=plan)
     elif action == "no":
         tg.answer(cb["id"], "Đã bỏ")
         tg.clear_buttons(job["tg_message_id"])
@@ -534,8 +585,17 @@ def handle_message(msg):
         return start_rewrite(waiting, text)
     if not rep or not text:
         return
-    job = db.by_message(rep["message_id"])
+    job = db.by_message(rep["message_id"]) or job_by_thumb_msg(rep["message_id"])
     if not job:
+        return
+    m = re.match(r"^\s*thumb\s*[:：]\s*(.+)$", text, re.I | re.S)
+    if m and job["status"] == "waiting_approval":
+        plan = json.loads(job["script_json"])
+        src = os.path.join(job_dir(job["id"]), "src.mp4")
+        if plan.get("thumb") and os.path.exists(src):
+            plan["thumb"]["text"] = m.group(1).strip()
+            send_thumb(job, plan, src, job_dir(job["id"]))
+            db.update(job["id"], script=plan)
         return
     links = []
     for line in text.splitlines():                     # one link per line, optional "Tên: link"
