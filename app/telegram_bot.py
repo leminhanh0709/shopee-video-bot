@@ -46,6 +46,14 @@ def send_video(path, caption, job_id):
     return res["message_id"]
 
 
+def send_photo(path, caption, markup=None):
+    with open(path, "rb") as f:
+        data = {"chat_id": config.TELEGRAM_ADMIN_CHAT_ID, "caption": caption[:1000]}
+        if markup:
+            data["reply_markup"] = markup
+        return call("sendPhoto", data, files={"photo": f}, timeout=120)
+
+
 def answer(callback_id, text=""):
     try:
         call("answerCallbackQuery", {"callback_query_id": callback_id, "text": text})
