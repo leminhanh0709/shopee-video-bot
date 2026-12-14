@@ -1,4 +1,5 @@
 """Post the finished video to the Facebook Page and drop the affiliate link in the first comment."""
+import os
 import time
 
 import requests
@@ -6,11 +7,19 @@ import requests
 from . import config
 
 
-def post_video(path, caption):
+def post_video(path, caption, thumb=None):
     url = f"https://graph-video.facebook.com/{config.FB_GRAPH_VERSION}/{config.FB_PAGE_ID}/videos"
     with open(path, "rb") as f:
-        r = requests.post(url, data={"access_token": config.FB_PAGE_TOKEN, "description": caption},
-                          files={"source": f}, timeout=600)
+        files = {"source": f}
+        th = open(thumb, "rb") if thumb and os.path.exists(thumb) else None
+        if th:
+            files["thumb"] = ("thumb.jpg", th, "image/jpeg")      # custom cover image
+        try:
+            r = requests.post(url, data={"access_token": config.FB_PAGE_TOKEN, "description": caption},
+                              files=files, timeout=600)
+        finally:
+            if th:
+                th.close()
     j = r.json()
     if "id" not in j:
         raise RuntimeError(f"Facebook đăng video lỗi: {j}")
@@ -40,8 +49,8 @@ def comment_text(links):
     return config.FB_COMMENT_MULTI_HEADER + "\n" + "\n".join(f"• {l}" for l in lines)
 
 
-def publish(path, caption, links):
-    vid = post_video(path, caption)
+def publish(path, caption, links, thumb=None):
+    vid = post_video(path, caption, thumb)
     text = comment_text(links)
     cid = comment(vid, text) if text else None
     return vid, cid, f"https://www.facebook.com/{vid}"
