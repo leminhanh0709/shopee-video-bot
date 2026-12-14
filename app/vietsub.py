@@ -32,7 +32,7 @@ CAPTION: caption bài đăng Facebook 1-2 câu trên 1 dòng, giọng chia sẻ 
 ..."""
 
 
-def translate(cues, rewrite_note=None, previous=None):
+def translate(cues, rewrite_note=None, previous=None, heard=False):
     """Adds "vi" to each cue (in place) and returns (cues, post_caption, summary)."""
     rows = "\n".join(f'{i}. [{c["start"]:.1f}s-{c["end"]:.1f}s, y={c["y_top"]:.2f}] {c["zh"]}' for i, c in enumerate(cues))
     extra = ""
@@ -44,7 +44,7 @@ def translate(cues, rewrite_note=None, previous=None):
     elif previous:
         extra += "Hãy dịch lại theo cách khác, tự nhiên và cuốn hơn bản trước.\n"
     client = anthropic.Anthropic(api_key=config.ANTHROPIC_API_KEY)
-    prompt = PROMPT.format(extra=extra, cues=rows)
+    prompt = _heard(PROMPT.format(extra=extra, cues=rows), heard)
     for attempt in range(2):                      # plain "number|text" lines: quotes/symbols can't break it
         msg = client.messages.create(model=config.CLAUDE_MODEL, max_tokens=16000,
                                      messages=[{"role": "user", "content": prompt}])
@@ -66,6 +66,14 @@ def translate(cues, rewrite_note=None, previous=None):
     for i, c in enumerate(cues):
         c["vi"] = vi.get(i, "")
     return cues, caption, summary
+
+
+def _heard(prompt, heard):
+    if not heard:
+        return prompt
+    return (prompt.replace("các dòng chữ tiếng Trung đọc được (bằng OCR) trên video",
+                           "các câu tiếng Trung nghe được (máy nghe tự động) từ lời nói trong video")
+                  .replace("OCR có thể đọc sai vài chữ", "Máy nghe có thể nghe sai vài chữ hoặc nghe nhầm tiếng nhạc thành lời"))
 
 
 # ---------------- render ----------------
