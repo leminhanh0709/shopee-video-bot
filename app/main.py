@@ -7,7 +7,7 @@ import threading
 import time
 import traceback
 
-from . import claude_script, config, db, drive, facebook, music, render, textdetect, vietsub, telegram_bot as tg
+from . import claude_script, config, db, drive, dub, facebook, music, render, textdetect, vietsub, telegram_bot as tg
 
 URL_RE = re.compile(r"https?://\S+")
 
@@ -186,24 +186,27 @@ def process_music(job):
     log(jid, "sent for approval (music)")
 
 
-def process_sub(job):
+def process_sub(job, kind="sub"):
+    """kind 'sub': Vietnamese subtitles over the Chinese ones. kind 'dub': same + Vbee reads every line."""
+    mod, label = (dub, "lồng tiếng") if kind == "dub" else (vietsub, "sub")
     jid = job["id"]
     db.update(jid, status="processing", attempts=(job["attempts"] or 0) + 1)
     d = job_dir(jid)
     src = os.path.join(d, "src.mp4")
     previous = json.loads(job["script_json"]) if job.get("script_json") else None
     if not previous:
-        tg.send_text(f"⏳ Bắt đầu làm video #{jid} ({job['name']}) – chế độ sub. Khoảng 5–8 phút.")
+        tg.send_text(f"⏳ Bắt đầu làm video #{jid} ({job['name']}) – chế độ {label}. "
+                     f"Video dài 2–3 phút có thể mất 20–40 phút, cứ để bot chạy.")
     fetch_src(job, src)
     if previous:                                    # "Sửa sub": reuse what OCR read, only translate again
         plan = previous
         old = [dict(c) for c in plan["cues"]]
-        step(job, "Claude dịch lại sub")
-        plan["cues"], plan["post_caption"], plan["summary"] = vietsub.translate(
+        step(job, f"Claude dịch lại ({label})")
+        plan["cues"], plan["post_caption"], plan["summary"] = mod.translate(
             plan["cues"], rewrite_note=job.get("rewrite_note"), previous=old)
     else:
         dur = claude_script.probe_duration(src)
-        plan = {"mode": "sub", "end_cut": dur, "text_bands": [], "flip_safe": False}
+        plan = {"mode": kind, "end_cut": dur, "text_bands": [], "flip_safe": False}
         step(job, "tìm chữ nước ngoài để che")
         try:
             bands, _ = textdetect.detect(src, d, dur)   # sub mode keeps the whole video: no "title card" cut
@@ -215,23 +218,24 @@ def process_sub(job):
         if not cues:
             raise RuntimeError("Không đọc được dòng sub tiếng Trung nào trên video. Video này có thể không có sub "
                                "in sẵn – thử đổi tên file sang chế độ voice hoặc nhac.")
-        step(job, "Claude dịch sub")
-        plan["cues"], plan["post_caption"], plan["summary"] = vietsub.translate(cues)
-    step(job, "gắn sub và dựng video")
+        step(job, f"Claude dịch ({label})")
+        plan["cues"], plan["post_caption"], plan["summary"] = mod.translate(cues)
+    step(job, "lồng tiếng, gắn sub và dựng video" if kind == "dub" else "gắn sub và dựng video")
     out = os.path.join(d, "final.mp4")
-    vietsub.render_video(src, plan, d, out, seed=jid * 100 + (job["attempts"] or 0))
-    name = re.sub(r"\.[A-Za-z0-9]+$", "", job["name"]) + f"__sub_v{(job['attempts'] or 0) + 1}.mp4"
+    mod.render_video(src, plan, d, out, seed=jid * 100 + (job["attempts"] or 0))
+    suffix = "long" if kind == "dub" else "sub"
+    name = re.sub(r"\.[A-Za-z0-9]+$", "", job["name"]) + f"__{suffix}_v{(job['attempts'] or 0) + 1}.mp4"
     out_id, out_link = drive.upload(out, name, config.DRIVE_OUTPUT_FOLDER_ID, description=job["product_link"] or "")
     try:
         drive.move(job["drive_file_id"], config.DRIVE_SOURCE_DONE_FOLDER_ID)
     except Exception as e:
         log(jid, "move source failed (ignored):", e)
     send_preview(job, out, d, out_link)
-    msg = tg.send_text(vietsub.caption(job, plan), markup=vietsub.buttons(jid))
+    msg = tg.send_text(mod.caption(job, plan), markup=mod.buttons(jid))
     db.update(jid, status="waiting_approval", script=plan, output_path=out, output_drive_id=out_id,
               tg_message_id=msg["message_id"] if msg else None, rewrite_note=None, error=None)
     CURRENT.update(job=None, step="")
-    log(jid, "sent for approval (sub)")
+    log(jid, f"sent for approval ({kind})")
 
 
 def process(job):
@@ -240,6 +244,8 @@ def process(job):
             return process_music(job)
         if job.get("mode") == "sub":
             return process_sub(job)
+        if job.get("mode") == "dub":
+            return process_sub(job, kind="dub")
         return process_voice(job)
     finally:
         tidy(job_dir(job["id"]))                    # success or failure: drop the big temporary files
@@ -365,6 +371,8 @@ def set_buttons(job):
 
 
 def _buttons(job):
+    if job.get("mode") == "dub":
+        return dub.buttons(job["id"])
     return vietsub.buttons(job["id"]) if job.get("mode") == "sub" else tg.buttons(job["id"])
 
 
@@ -382,8 +390,8 @@ def start_rewrite(job, note):
     if job.get("mode") == "music":
         return tg.send_text(f"🎵 Video #{job['id']} là video nhạc nên bot đổi sang bài ngẫu nhiên khác, khoảng 2–3 phút.",
                             reply_to=job["tg_message_id"])
-    if job.get("mode") == "sub":
-        return tg.send_text(f"✏️ Ok, đang dịch lại sub video #{job['id']} theo ý: {msg}\nKhoảng 3–5 phút nữa có bản mới.",
+    if job.get("mode") in ("sub", "dub"):
+        return tg.send_text(f"✏️ Ok, đang dịch lại video #{job['id']} theo ý: {msg}\nKhoảng 3–5 phút nữa có bản mới.",
                             reply_to=job["tg_message_id"])
     tg.send_text(f"🔁 Ok, đang viết lại video #{job['id']} theo hướng: {msg}\nKhoảng 3–5 phút nữa có bản mới.",
                  reply_to=job["tg_message_id"])
@@ -416,7 +424,7 @@ def handle_callback(cb):
             cancel_rewrite(old, quiet=True)
         tg.clear_buttons(job["tg_message_id"])
         db.update(job["id"], status="awaiting_note")
-        ask = vietsub.ASK if job.get("mode") == "sub" else REWRITE_ASK
+        ask = {"sub": vietsub.ASK, "dub": dub.ASK}.get(job.get("mode"), REWRITE_ASK)
         tg.send_text(ask.format(id=job["id"]), reply_to=job["tg_message_id"])
     elif action == "mu" and job["status"] == "waiting_approval":
         tg.answer(cb["id"], "Đang đổi nhạc")
