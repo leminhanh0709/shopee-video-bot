@@ -64,6 +64,9 @@ FB_GRAPH_VERSION = _get("FB_GRAPH_VERSION", "v23.0")
 FB_COMMENT_TEMPLATE = _get("FB_COMMENT_TEMPLATE", "Link mua mình để ở đây nha 👉 {link}")
 FB_COMMENT_MULTI_HEADER = _get("FB_COMMENT_MULTI_HEADER", "Đồ mình dùng trong video để ở đây nha 👇")
 
+# --- Thumbnail (Claude picks a frame + writes a short hook, printed on the cover) ---
+THUMB_ENABLED = _bool("THUMB_ENABLED", "1")
+
 # --- Video options ---
 MUSIC_ENABLED = _bool("MUSIC_ENABLED", "0")
 FLIP_ENABLED = _bool("FLIP_ENABLED", "0")
