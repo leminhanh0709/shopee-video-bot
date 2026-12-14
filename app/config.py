@@ -30,6 +30,11 @@ CLAUDE_MODEL = _get("CLAUDE_MODEL", "claude-sonnet-4-5")
 MAX_FRAMES = int(_get("MAX_FRAMES", "60"))
 STYLE_NOTE = _get("STYLE_NOTE", "")  # extra direction for the script, optional
 
+# --- Speech to text (sub/long modes): Groq Whisper. Empty key = read on-screen subtitles only ---
+GROQ_API_KEY = _get("GROQ_API_KEY")
+GROQ_MODEL = _get("GROQ_MODEL", "whisper-large-v3")
+TEXT_REVIEW = _bool("TEXT_REVIEW", "1")      # sub/long: send the translation to approve before making the video
+
 # --- Text to speech ---
 TTS_PROVIDER = _get("TTS_PROVIDER", "vbee").lower()   # vbee | azure | fpt
 VBEE_APP_ID = _get("VBEE_APP_ID")
