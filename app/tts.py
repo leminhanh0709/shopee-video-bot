@@ -37,7 +37,7 @@ def _vbee_chunk(text):
     r = requests.post("https://api.vbee.vn/v1/tts", timeout=60, headers={
         "Authorization": f"Bearer {config.VBEE_TOKEN}", "App-Id": config.VBEE_APP_ID,
         "Content-Type": "application/json"}, json={
-        "text": text, "voiceCode": config.VBEE_VOICE, "outputFormat": "mp3",
+        "text": text, "voiceCode": _VOICE or config.VBEE_VOICE, "outputFormat": "mp3",
         "bitrate": 128, "speed": config.VBEE_SPEED, "mode": "sync"})
     if r.status_code != 200 or r.headers.get("content-type", "").startswith("application/json"):
         raise RuntimeError(f"Vbee lỗi {r.status_code}: {r.text[:300]}")
@@ -64,7 +64,7 @@ _vbee_mode = {"async": False}   # flips to async if the package has no realtime 
 def _vbee_async(text):
     """Batch API: submit, then poll the request until the audio link is ready."""
     r = requests.post("https://api.vbee.vn/v1/tts", timeout=60, headers=_VBEE_HEADERS(), json={
-        "text": text, "voiceCode": config.VBEE_VOICE, "outputFormat": "mp3", "bitrate": 128,
+        "text": text, "voiceCode": _VOICE or config.VBEE_VOICE, "outputFormat": "mp3", "bitrate": 128,
         "speed": config.VBEE_SPEED, "mode": "async",
         "webhookUrl": os.environ.get("VBEE_WEBHOOK_URL", "https://example.com/vbee-webhook")})
     j = r.json()
@@ -133,8 +133,16 @@ def _fpt(text):
     return _decode(_retry(call))
 
 
-def speak(text):
+_VOICE = None     # Vbee voice for the current call (dub mode picks male/female); None = VBEE_VOICE
+
+
+def speak(text, voice=None):
+    global _VOICE
     provider = {"vbee": _vbee, "azure": _azure, "fpt": _fpt}.get(config.TTS_PROVIDER)
     if not provider:
         raise RuntimeError(f"TTS_PROVIDER không hợp lệ: {config.TTS_PROVIDER}")
-    return provider(text)
+    _VOICE = voice
+    try:
+        return provider(text)
+    finally:
+        _VOICE = None
