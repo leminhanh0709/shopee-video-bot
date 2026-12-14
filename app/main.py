@@ -7,7 +7,7 @@ import threading
 import time
 import traceback
 
-from . import claude_script, config, db, drive, dub, facebook, music, render, textdetect, vietsub, telegram_bot as tg
+from . import claude_script, config, db, drive, dub, facebook, listen, music, render, textdetect, vietsub, telegram_bot as tg
 
 URL_RE = re.compile(r"https?://\S+")
 
@@ -186,24 +186,73 @@ def process_music(job):
     log(jid, "sent for approval (music)")
 
 
+RENDER = "__render__"            # rewrite_note value: the owner approved the translation -> make the video
+
+
+def text_buttons(job_id):
+    return json.dumps({"inline_keyboard": [
+        [{"text": "✅ Làm video", "callback_data": f"mk:{job_id}"}],
+        [{"text": "✏️ Sửa lời", "callback_data": f"re:{job_id}"},
+         {"text": "🗑 Bỏ", "callback_data": f"no:{job_id}"}],
+    ]})
+
+
+def send_long(text, markup):
+    """Telegram messages max out at 4096 characters: long line lists go out in parts, buttons on the last."""
+    parts, cur = [], ""
+    for line in text.split("\n"):
+        if len(cur) + len(line) + 1 > 3800 and cur:
+            parts.append(cur); cur = ""
+        cur += line + "\n"
+    parts.append(cur)
+    msg = None
+    for i, part in enumerate(parts):
+        msg = tg.send_text(part, markup=markup if i == len(parts) - 1 else None)
+    return msg
+
+
+def get_cues(job, src, d, plan):
+    """What is said, with timing: Groq listening if there's a key and people talk, else OCR of the subtitles."""
+    bands = plan.get("text_bands") or []
+    sub_line = next((b for b in bands if b["y_bottom"] - b["y_top"] <= 0.09 and b["y_top"] > 0.3), None)
+    if listen.enabled():
+        step(job, "nghe lời thoại (Groq)")
+        try:
+            y_mid = (sub_line["y_top"] + sub_line["y_bottom"]) / 2 if sub_line else 0.72
+            cues = listen.transcribe(src, d, plan["end_cut"], y_mid=y_mid)
+            if listen.worth_it(cues):
+                return cues, "listen"
+            log(job["id"], "almost no speech, reading on-screen subtitles instead")
+        except Exception as e:
+            log(job["id"], "Groq failed, reading on-screen subtitles instead:", e)
+    step(job, "đọc sub tiếng Trung trên hình (lâu)")
+    cues = [c for c in textdetect.read_subs(src, d, plan["end_cut"]) if c["start"] < plan["end_cut"] - 0.2]
+    return cues, "ocr"
+
+
 def process_sub(job, kind="sub"):
-    """kind 'sub': Vietnamese subtitles over the Chinese ones. kind 'dub': same + Vbee reads every line."""
+    """kind 'sub': Vietnamese subtitles over the Chinese ones. kind 'dub': same + Vbee reads every line.
+    With TEXT_REVIEW on, the translation goes to Telegram first; the video is made after '✅ Làm video'."""
     mod, label = (dub, "lồng tiếng") if kind == "dub" else (vietsub, "sub")
     jid = job["id"]
     db.update(jid, status="processing", attempts=(job["attempts"] or 0) + 1)
     d = job_dir(jid)
     src = os.path.join(d, "src.mp4")
     previous = json.loads(job["script_json"]) if job.get("script_json") else None
+    note = job.get("rewrite_note")
     if not previous:
         tg.send_text(f"⏳ Bắt đầu làm video #{jid} ({job['name']}) – chế độ {label}. "
-                     f"Video dài 2–3 phút có thể mất 20–40 phút, cứ để bot chạy.")
+                     + ("Khoảng 5–10 phút có lời dịch để mày duyệt." if listen.enabled()
+                        else "Video dài 2–3 phút có thể mất 20–40 phút, cứ để bot chạy."))
     fetch_src(job, src)
-    if previous:                                    # "Sửa sub": reuse what OCR read, only translate again
+    if previous and note == RENDER:                 # translation approved -> straight to making the video
+        plan = previous
+    elif previous:                                  # "Sửa lời": keep what was heard/read, only translate again
         plan = previous
         old = [dict(c) for c in plan["cues"]]
         step(job, f"Claude dịch lại ({label})")
         plan["cues"], plan["post_caption"], plan["summary"] = mod.translate(
-            plan["cues"], rewrite_note=job.get("rewrite_note"), previous=old)
+            plan["cues"], rewrite_note=note, previous=old, heard=plan.get("source") == "listen")
     else:
         dur = claude_script.probe_duration(src)
         plan = {"mode": kind, "end_cut": dur, "text_bands": [], "flip_safe": False}
@@ -213,13 +262,21 @@ def process_sub(job, kind="sub"):
             plan["text_bands"] = bands                  # (a fixed notice + 2-line caption looked like a card)
         except Exception as e:
             log(jid, "OCR failed:", e)
-        step(job, "đọc sub tiếng Trung")
-        cues = [c for c in textdetect.read_subs(src, d, plan["end_cut"]) if c["start"] < plan["end_cut"] - 0.2]
+        cues, plan["source"] = get_cues(job, src, d, plan)
         if not cues:
-            raise RuntimeError("Không đọc được dòng sub tiếng Trung nào trên video. Video này có thể không có sub "
-                               "in sẵn – thử đổi tên file sang chế độ voice hoặc nhac.")
+            raise RuntimeError("Không nghe/đọc được lời tiếng Trung nào trong video – thử đổi tên file sang "
+                               "chế độ voice hoặc nhac.")
         step(job, f"Claude dịch ({label})")
-        plan["cues"], plan["post_caption"], plan["summary"] = mod.translate(cues)
+        plan["cues"], plan["post_caption"], plan["summary"] = mod.translate(cues, heard=plan["source"] == "listen")
+    if config.TEXT_REVIEW and note != RENDER:      # show the words first, make the video only when approved
+        msg = send_long("📝 BẢN DỊCH – CHƯA LÀM VIDEO\n"
+                        "👉 Ưng thì bấm ✅ Làm video. Chưa ổn thì bấm ✏️ Sửa lời hoặc reply tin có nút bấm.\n\n"
+                        + mod.caption(job, plan), text_buttons(jid))
+        db.update(jid, status="waiting_text", script=plan, tg_message_id=msg["message_id"] if msg else None,
+                  output_path=None, rewrite_note=None, error=None)     # an older video (if any) is now stale
+        CURRENT.update(job=None, step="")
+        log(jid, f"translation sent for review ({kind})")
+        return
     step(job, "lồng tiếng, gắn sub và dựng video" if kind == "dub" else "gắn sub và dựng video")
     out = os.path.join(d, "final.mp4")
     mod.render_video(src, plan, d, out, seed=jid * 100 + (job["attempts"] or 0))
@@ -231,7 +288,7 @@ def process_sub(job, kind="sub"):
     except Exception as e:
         log(jid, "move source failed (ignored):", e)
     send_preview(job, out, d, out_link)
-    msg = tg.send_text(mod.caption(job, plan), markup=mod.buttons(jid))
+    msg = send_long(mod.caption(job, plan), mod.buttons(jid))
     db.update(jid, status="waiting_approval", script=plan, output_path=out, output_drive_id=out_id,
               tg_message_id=msg["message_id"] if msg else None, rewrite_note=None, error=None)
     CURRENT.update(job=None, step="")
@@ -349,6 +406,8 @@ def status_text():
     c = db.counts()
     if c.get("awaiting_note"):
         lines.append(f"✍️ Đang chờ mày gõ hướng viết lại: {c['awaiting_note']} video")
+    if c.get("waiting_text"):
+        lines.append(f"📝 Đang chờ mày duyệt lời dịch: {c['waiting_text']} video")
     lines.append(f"📥 Đang chờ làm: {c.get('queued', 0)} · 👀 Chờ duyệt: {c.get('waiting_approval', 0)} · "
                  f"❌ Lỗi: {c.get('failed', 0)} · 🎉 Đã đăng: {c.get('posted', 0)}")
     return "\n".join(lines)
@@ -371,13 +430,17 @@ def set_buttons(job):
 
 
 def _buttons(job):
+    if job.get("status") == "waiting_text" or (job.get("mode") in ("sub", "dub") and not job.get("output_path")):
+        return text_buttons(job["id"])
     if job.get("mode") == "dub":
         return dub.buttons(job["id"])
     return vietsub.buttons(job["id"]) if job.get("mode") == "sub" else tg.buttons(job["id"])
 
 
 def cancel_rewrite(job, quiet=False):
-    db.update(job["id"], status="waiting_approval")
+    back = "waiting_text" if job.get("mode") in ("sub", "dub") and not job.get("output_path") else "waiting_approval"
+    job = dict(job, status=back)
+    db.update(job["id"], status=back)
     set_buttons(job)
     if not quiet:
         tg.send_text(f"↩️ Đã hủy viết lại video #{job['id']}. Video quay lại chờ duyệt.", reply_to=job["tg_message_id"])
@@ -391,13 +454,13 @@ def start_rewrite(job, note):
         return tg.send_text(f"🎵 Video #{job['id']} là video nhạc nên bot đổi sang bài ngẫu nhiên khác, khoảng 2–3 phút.",
                             reply_to=job["tg_message_id"])
     if job.get("mode") in ("sub", "dub"):
-        return tg.send_text(f"✏️ Ok, đang dịch lại video #{job['id']} theo ý: {msg}\nKhoảng 3–5 phút nữa có bản mới.",
+        return tg.send_text(f"✏️ Ok, đang dịch lại video #{job['id']} theo ý: {msg}\nKhoảng 1–2 phút nữa có bản dịch mới.",
                             reply_to=job["tg_message_id"])
     tg.send_text(f"🔁 Ok, đang viết lại video #{job['id']} theo hướng: {msg}\nKhoảng 3–5 phút nữa có bản mới.",
                  reply_to=job["tg_message_id"])
 
 
-STATUS_VI = {"awaiting_note": "đang chờ mày gõ hướng viết lại", "queued": "đang chờ làm", "processing": "đang làm", "waiting_approval": "đang chờ mày duyệt",
+STATUS_VI = {"waiting_text": "đang chờ mày duyệt lời dịch", "awaiting_note": "đang chờ mày gõ hướng viết lại", "queued": "đang chờ làm", "processing": "đang làm", "waiting_approval": "đang chờ mày duyệt",
              "approved": "đã duyệt", "posted": "đã đăng", "rejected": "đã bỏ", "failed": "bị lỗi"}
 
 
@@ -417,7 +480,13 @@ def handle_callback(cb):
             traceback.print_exc()
             tg.send_text(f"❌ Đăng lỗi: {str(e)[:800]}", reply_to=job["tg_message_id"],
                          markup=music.buttons(job["id"]) if job.get("mode") == "music" else _buttons(job))
-    elif action == "re" and job["status"] == "waiting_approval":
+    elif action == "mk" and job["status"] == "waiting_text":
+        tg.answer(cb["id"], "Đang làm video")
+        tg.clear_buttons(job["tg_message_id"])
+        db.update(job["id"], status="queued", rewrite_note=RENDER)
+        tg.send_text(f"🎬 Ok, đang làm video #{job['id']} với lời dịch này. Khoảng 5–15 phút.",
+                     reply_to=job["tg_message_id"])
+    elif action == "re" and job["status"] in ("waiting_approval", "waiting_text"):
         tg.answer(cb["id"], "Mày muốn viết theo hướng nào?")
         old = db.latest_with_status("awaiting_note")       # only one rewrite question open at a time
         if old and old["id"] != job["id"]:
@@ -485,7 +554,7 @@ def handle_message(msg):
         db.update(job["id"], script=plan)
         tg.send_text(f"📝 Đã lưu caption cho #{job['id']}:\n{text}\n\nBấm ✅ Duyệt & đăng là bot đăng kèm caption này. "
                      "Reply lại câu khác thì bot thay bằng câu mới.", reply_to=job["tg_message_id"])
-    elif job["status"] in ("waiting_approval", "awaiting_note"):
+    elif job["status"] in ("waiting_approval", "awaiting_note", "waiting_text"):
         tg.clear_buttons(job["tg_message_id"])
         start_rewrite(job, text)
 
