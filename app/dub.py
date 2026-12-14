@@ -10,6 +10,7 @@ import anthropic
 import numpy as np
 
 from . import config, render, tts, vietsub
+from .vietsub import _heard
 
 SR = tts.SR
 
@@ -37,7 +38,7 @@ CAPTION: caption bài đăng Facebook 1-2 câu trên 1 dòng, giọng chia sẻ 
 ..."""
 
 
-def translate(cues, rewrite_note=None, previous=None):
+def translate(cues, rewrite_note=None, previous=None, heard=False):
     """Adds "vi" and "gender" ('nam' | 'nu') to each cue; returns (cues, post_caption, summary)."""
     rows = "\n".join(f'{i}. [{c["start"]:.1f}s-{c["end"]:.1f}s ({c["end"] - c["start"]:.1f}s), y={c["y_top"]:.2f}] {c["zh"]}'
                      for i, c in enumerate(cues))
@@ -50,7 +51,7 @@ def translate(cues, rewrite_note=None, previous=None):
     elif previous:
         extra += "Hãy dịch lại theo cách khác, tự nhiên và cuốn hơn bản trước.\n"
     client = anthropic.Anthropic(api_key=config.ANTHROPIC_API_KEY)
-    prompt = PROMPT.format(extra=extra, cues=rows)
+    prompt = _heard(PROMPT.format(extra=extra, cues=rows), heard)
     vi = {}
     for _ in range(2):
         msg = client.messages.create(model=config.CLAUDE_MODEL, max_tokens=16000,
