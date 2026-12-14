@@ -89,6 +89,11 @@ def latest_with_status(status):
         return dict(r) if r else None
 
 
+def with_status(status):
+    with _lock, _conn() as c:
+        return [dict(r) for r in c.execute("SELECT * FROM jobs WHERE status=? ORDER BY id", (status,))]
+
+
 def counts():
     with _lock, _conn() as c:
         return {r[0]: r[1] for r in c.execute("SELECT status, COUNT(*) FROM jobs GROUP BY status")}
