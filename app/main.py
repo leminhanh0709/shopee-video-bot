@@ -27,6 +27,60 @@ TEMP = ("ocr", "ocr_sub", "frames", "base.mp4", "cut.mp4", "preview.mp4", "mix.f
 FAILED_KEEP = 2 * 86400          # failed jobs keep their source 2 days so "Thử lại" doesn't re-download
 
 
+def scratch(job_id):
+    """Where the big temporary files go (intermediate video, OCR frames...): the container's own disk,
+    not the small paid volume - as long as it has room; otherwise the job folder on the volume as before."""
+    d = os.path.join(config.SCRATCH_DIR, f"job{job_id}")
+    try:
+        os.makedirs(d, exist_ok=True)
+        if shutil.disk_usage(d).free >= 3 * 1024 ** 3:
+            return d
+    except OSError:
+        pass
+    return job_dir(job_id)
+
+
+def disk_report():
+    """/dung: what is using the volume."""
+    def size(path):
+        if os.path.isfile(path):
+            return os.path.getsize(path)
+        return sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(path) for f in fs) if os.path.isdir(path) else 0
+    mb = lambda b: f"{b / 1e6:,.0f} MB"
+    u = shutil.disk_usage(config.DATA_DIR)
+    lines = [f"💾 Ổ bot (volume): đã dùng {mb(u.used)} / {mb(u.total)} · còn trống {mb(u.free)}",
+             f"• Kho nhạc đã tải về (cache): {mb(size(os.path.join(config.DATA_DIR, 'music_cache')))}",
+             f"• Dữ liệu bot: {mb(size(config.DB_PATH))}"]
+    jobs = []
+    for name in os.listdir(config.WORK_DIR):
+        m = re.fullmatch(r"job(\d+)", name)
+        if m:
+            j = db.get(int(m.group(1)))
+            jobs.append((size(os.path.join(config.WORK_DIR, name)), int(m.group(1)), j["status"] if j else "không rõ"))
+    lines.append(f"• Thư mục video: {len(jobs)} cái, tổng {mb(sum(j[0] for j in jobs))}")
+    for b, jid, st in sorted(jobs, reverse=True)[:10]:
+        lines.append(f"   #{jid}: {mb(b)} ({STATUS_VI.get(st, st)})")
+    try:
+        t = shutil.disk_usage(config.SCRATCH_DIR if os.path.isdir(config.SCRATCH_DIR) else "/tmp")
+        lines.append(f"🗂 Đĩa tạm của máy (cho file trung gian): còn trống {mb(t.free)}")
+    except OSError:
+        pass
+    lines.append("\nGõ /don để xóa kho nhạc tạm + video lỗi + video không còn cần.")
+    return "\n".join(lines)
+
+
+def deep_clean():
+    """/don: music cache (re-downloaded when needed), failed jobs, then the normal cleanup."""
+    shutil.rmtree(os.path.join(config.DATA_DIR, "music_cache"), ignore_errors=True)
+    for name in os.listdir(config.WORK_DIR):
+        m = re.fullmatch(r"job(\d+)", name)
+        if m:
+            j = db.get(int(m.group(1)))
+            if j and j["status"] == "failed":
+                shutil.rmtree(os.path.join(config.WORK_DIR, name), ignore_errors=True)
+    cleanup()
+
+
 def tidy(d):
     """Delete working files once a video is made; keep src.mp4 (for rewrite/swap) and final.mp4 (to post)."""
     for name in TEMP:
@@ -98,7 +152,7 @@ def job_by_thumb_msg(msg_id):
 def send_preview(job, out, d, link):
     """Send the finished video to Telegram. Uploads from Railway sometimes stall: retry, and if it still
     fails don't throw the finished video away - send the Drive link instead (the video is already there)."""
-    preview = render.telegram_preview(out, d)
+    preview = render.telegram_preview(out, scratch(job["id"]))
     cap = f"🎬 #{job['id']} · {job['name']}"
     last = None
     for attempt in range(3):
@@ -201,7 +255,7 @@ def process_music(job):
                 "style": style, **music.pick(tracks)}
         step(job, "tìm chữ nước ngoài để che")
         try:
-            bands, title_t = textdetect.detect(src, d, dur)
+            bands, title_t = textdetect.detect(src, scratch(jid), dur)
             if title_t and title_t < dur:
                 plan["end_cut"] = title_t           # cut the ending title/recipe card
             plan["text_bands"] = bands
@@ -209,7 +263,7 @@ def process_music(job):
             log(jid, "OCR failed:", e)
     step(job, "ghép nhạc và dựng video")
     out = os.path.join(d, "final.mp4")
-    music.render_video(src, plan, d, out, music.track_file({"id": plan["track_id"], "name": plan["track_name"]}),
+    music.render_video(src, plan, scratch(jid), out, music.track_file({"id": plan["track_id"], "name": plan["track_name"]}),
                        seed=jid * 100 + (job["attempts"] or 0))
     name = re.sub(r"\.[A-Za-z0-9]+$", "", job["name"]) + f"__nhac_v{(job['attempts'] or 0) + 1}.mp4"
     out_id, out_link = drive.upload(out, name, config.DRIVE_OUTPUT_FOLDER_ID, description=job["product_link"] or "")
@@ -282,8 +336,9 @@ def process_sub(job, kind="sub"):
     note = job.get("rewrite_note")
     if not previous:
         tg.send_text(f"⏳ Bắt đầu làm video #{jid} ({job['name']}) – chế độ {label}. "
-                     + ("Khoảng 5–10 phút có lời dịch để mày duyệt." if listen.enabled()
-                        else "Video dài 2–3 phút có thể mất 20–40 phút, cứ để bot chạy."))
+                     + ("Video dài 2–3 phút có thể mất 20–40 phút, cứ để bot chạy." if not listen.enabled()
+                        else "Khoảng 5–10 phút có lời dịch để mày duyệt." if config.TEXT_REVIEW
+                        else "Khoảng 10–25 phút có video."))
     fetch_src(job, src)
     if previous and note == RENDER:                 # translation approved -> straight to making the video
         plan = previous
@@ -298,11 +353,11 @@ def process_sub(job, kind="sub"):
         plan = {"mode": kind, "end_cut": dur, "text_bands": [], "flip_safe": False}
         step(job, "tìm chữ nước ngoài để che")
         try:
-            bands, _ = textdetect.detect(src, d, dur)   # sub mode keeps the whole video: no "title card" cut
+            bands, _ = textdetect.detect(src, scratch(jid), dur)   # sub mode keeps the whole video: no "title card" cut
             plan["text_bands"] = bands                  # (a fixed notice + 2-line caption looked like a card)
         except Exception as e:
             log(jid, "OCR failed:", e)
-        cues, plan["source"] = get_cues(job, src, d, plan)
+        cues, plan["source"] = get_cues(job, src, scratch(jid), plan)
         if not cues:
             raise RuntimeError("Không nghe/đọc được lời tiếng Trung nào trong video – thử đổi tên file sang "
                                "chế độ voice hoặc nhac.")
@@ -319,7 +374,7 @@ def process_sub(job, kind="sub"):
         return
     step(job, "lồng tiếng, gắn sub và dựng video" if kind == "dub" else "gắn sub và dựng video")
     out = os.path.join(d, "final.mp4")
-    mod.render_video(src, plan, d, out, seed=jid * 100 + (job["attempts"] or 0))
+    mod.render_video(src, plan, scratch(jid), out, seed=jid * 100 + (job["attempts"] or 0))
     suffix = "long" if kind == "dub" else "sub"
     name = re.sub(r"\.[A-Za-z0-9]+$", "", job["name"]) + f"__{suffix}_v{(job['attempts'] or 0) + 1}.mp4"
     out_id, out_link = drive.upload(out, name, config.DRIVE_OUTPUT_FOLDER_ID, description=job["product_link"] or "")
@@ -347,6 +402,7 @@ def process(job):
         return process_voice(job)
     finally:
         tidy(job_dir(job["id"]))                    # success or failure: drop the big temporary files
+        shutil.rmtree(os.path.join(config.SCRATCH_DIR, f"job{job['id']}"), ignore_errors=True)
 
 
 def process_voice(job):
@@ -358,10 +414,10 @@ def process_voice(job):
     fetch_src(job, src)
     previous = json.loads(job["script_json"]) if job.get("script_json") else None
     step(job, "Claude viết thoại")
-    plan = claude_script.write_script(src, d, rewrite_note=job.get("rewrite_note"), previous=previous)
+    plan = claude_script.write_script(src, scratch(jid), rewrite_note=job.get("rewrite_note"), previous=previous)
     step(job, "tìm chữ nước ngoài để che")
     try:
-        bands, title_t = textdetect.detect(src, d, plan["end_cut"])
+        bands, title_t = textdetect.detect(src, scratch(jid), plan["end_cut"])
         if title_t and title_t < plan["end_cut"] and any(s["start"] < title_t - 0.3 for s in plan["segments"]):
             plan["end_cut"] = title_t
             plan["segments"] = [s for s in plan["segments"] if s["start"] < title_t - 0.3]
@@ -371,7 +427,7 @@ def process_voice(job):
         log(jid, "OCR failed, using Claude's estimate:", e)
     out = os.path.join(d, "final.mp4")
     step(job, "lồng tiếng và dựng video")
-    render.render(src, plan, d, out, seed=jid * 100 + (job["attempts"] or 0))
+    render.render(src, plan, scratch(jid), out, seed=jid * 100 + (job["attempts"] or 0))
     name = re.sub(r"\.[A-Za-z0-9]+$", "", job["name"]) + f"__vi_v{(job['attempts'] or 0) + 1}.mp4"
     out_id, out_link = drive.upload(out, name, config.DRIVE_OUTPUT_FOLDER_ID, description=job["product_link"] or "")
     try:
@@ -572,6 +628,13 @@ def handle_message(msg):
                             "Reply tin video bằng link để gắn link, hoặc bằng góp ý để viết lại.")
     if text == "/status":
         return tg.send_text(status_text())
+    if text == "/dung":
+        return tg.send_text(disk_report())
+    if text == "/don":
+        if CURRENT["job"]:
+            return tg.send_text("⏳ Bot đang làm video, chờ xong rồi gõ /don lại nhé.")
+        deep_clean()
+        return tg.send_text("🧹 Đã dọn xong.\n\n" + disk_report())
     rep = msg.get("reply_to_message")
     waiting = db.latest_with_status("awaiting_note")
     if text.lower() in ("/huy", "/hủy", "/cancel"):
