@@ -75,6 +75,7 @@ SHOPEE_SHORT_DOMAIN = _get("SHOPEE_SHORT_DOMAIN", "https://s.shopee.vn/")
 # --- Storage ---
 DATA_DIR = _get("DATA_DIR", "/data")
 WORK_DIR = os.path.join(DATA_DIR, "work")
+SCRATCH_DIR = _get("SCRATCH_DIR", "/tmp/shopee-bot")   # big temporary files: container disk, not the volume
 DB_PATH = os.path.join(DATA_DIR, "jobs.db")
 FONT_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "fonts")
 
