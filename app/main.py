@@ -81,6 +81,27 @@ def deep_clean():
     cleanup()
 
 
+def fast_src(job, src, speed):
+    """Source video sped up (picture AND original sound, pitch kept) - sub/long/nhac modes, VIDEO_SPEED.
+    Hearing, reading, translating and dubbing then all run on this faster timeline, so they stay in sync."""
+    if abs(speed - 1.0) < 0.01:
+        return src
+    out = os.path.join(scratch(job["id"]), f"src_x{speed:.2f}.mp4")
+    if os.path.exists(out):
+        return out
+    step(job, f"tăng tốc video x{speed:g}")
+    vf = f"[0:v]setpts=PTS/{speed:.4f}[v]"
+    args = ["ffmpeg", "-y", "-loglevel", "error", "-i", src]
+    if vietsub._has_audio(src):
+        args += ["-filter_complex", vf + f";[0:a]atempo={speed:.4f}[a]", "-map", "[v]", "-map", "[a]",
+                 "-c:a", "aac", "-b:a", "192k"]
+    else:
+        args += ["-filter_complex", vf, "-map", "[v]"]
+    render._run(args + ["-c:v", "libx264", "-preset", "veryfast", "-crf", "16", out + ".part.mp4"])
+    os.replace(out + ".part.mp4", out)
+    return out
+
+
 def tidy(d):
     """Delete working files once a video is made; keep src.mp4 (for rewrite/swap) and final.mp4 (to post)."""
     for name in TEMP:
@@ -245,17 +266,19 @@ def process_music(job):
         raise RuntimeError(f"Không thấy thư mục nhạc '{style}' (hoặc thư mục đó chưa có bài nào) trong kho nhạc. "
                            f"Các thư mục đang có: {have}. Tạo thư mục rồi bấm Thử lại.")
     previous = json.loads(job["script_json"]) if job.get("script_json") else None
+    spd = float((previous or {}).get("speed", config.VIDEO_SPEED))
+    vsrc = fast_src(job, src, spd)
     if previous:                                    # "Đổi nhạc": reuse text detection, new random track
         step(job, "đổi bài nhạc khác")
         used = previous.get("music_history", []) + [previous["track_id"]]
         plan = dict(previous, music_history=used, **music.pick(tracks, used))
     else:
-        dur = claude_script.probe_duration(src)
+        dur = claude_script.probe_duration(vsrc)
         plan = {"mode": "music", "end_cut": dur, "text_bands": [], "flip_safe": False, "music_history": [],
-                "style": style, **music.pick(tracks)}
+                "style": style, "speed": spd, **music.pick(tracks)}
         step(job, "tìm chữ nước ngoài để che")
         try:
-            bands, title_t = textdetect.detect(src, scratch(jid), dur)
+            bands, title_t = textdetect.detect(vsrc, scratch(jid), dur)
             if title_t and title_t < dur:
                 plan["end_cut"] = title_t           # cut the ending title/recipe card
             plan["text_bands"] = bands
@@ -263,7 +286,7 @@ def process_music(job):
             log(jid, "OCR failed:", e)
     step(job, "ghép nhạc và dựng video")
     out = os.path.join(d, "final.mp4")
-    music.render_video(src, plan, scratch(jid), out, music.track_file({"id": plan["track_id"], "name": plan["track_name"]}),
+    music.render_video(vsrc, plan, scratch(jid), out, music.track_file({"id": plan["track_id"], "name": plan["track_name"]}),
                        seed=jid * 100 + (job["attempts"] or 0))
     name = re.sub(r"\.[A-Za-z0-9]+$", "", job["name"]) + f"__nhac_v{(job['attempts'] or 0) + 1}.mp4"
     out_id, out_link = drive.upload(out, name, config.DRIVE_OUTPUT_FOLDER_ID, description=job["product_link"] or "")
@@ -340,6 +363,7 @@ def process_sub(job, kind="sub"):
                         else "Khoảng 5–10 phút có lời dịch để mày duyệt." if config.TEXT_REVIEW
                         else "Khoảng 10–25 phút có video."))
     fetch_src(job, src)
+    spd = float((previous or {}).get("speed", config.VIDEO_SPEED))
     if previous and note == RENDER:                 # translation approved -> straight to making the video
         plan = previous
     elif previous:                                  # "Sửa lời": keep what was heard/read, only translate again
@@ -349,15 +373,16 @@ def process_sub(job, kind="sub"):
         plan["cues"], plan["post_caption"], plan["summary"] = mod.translate(
             plan["cues"], rewrite_note=note, previous=old, heard=plan.get("source") == "listen")
     else:
-        dur = claude_script.probe_duration(src)
-        plan = {"mode": kind, "end_cut": dur, "text_bands": [], "flip_safe": False}
+        vsrc = fast_src(job, src, spd)               # everything below works on the sped-up video
+        dur = claude_script.probe_duration(vsrc)
+        plan = {"mode": kind, "end_cut": dur, "text_bands": [], "flip_safe": False, "speed": spd}
         step(job, "tìm chữ nước ngoài để che")
         try:
-            bands, _ = textdetect.detect(src, scratch(jid), dur)   # sub mode keeps the whole video: no "title card" cut
+            bands, _ = textdetect.detect(vsrc, scratch(jid), dur)   # sub mode keeps the whole video: no "title card" cut
             plan["text_bands"] = bands                  # (a fixed notice + 2-line caption looked like a card)
         except Exception as e:
             log(jid, "OCR failed:", e)
-        cues, plan["source"] = get_cues(job, src, scratch(jid), plan)
+        cues, plan["source"] = get_cues(job, vsrc, scratch(jid), plan)
         if not cues:
             raise RuntimeError("Không nghe/đọc được lời tiếng Trung nào trong video – thử đổi tên file sang "
                                "chế độ voice hoặc nhac.")
@@ -374,7 +399,7 @@ def process_sub(job, kind="sub"):
         return
     step(job, "lồng tiếng, gắn sub và dựng video" if kind == "dub" else "gắn sub và dựng video")
     out = os.path.join(d, "final.mp4")
-    mod.render_video(src, plan, scratch(jid), out, seed=jid * 100 + (job["attempts"] or 0))
+    mod.render_video(fast_src(job, src, spd), plan, scratch(jid), out, seed=jid * 100 + (job["attempts"] or 0))
     suffix = "long" if kind == "dub" else "sub"
     name = re.sub(r"\.[A-Za-z0-9]+$", "", job["name"]) + f"__{suffix}_v{(job['attempts'] or 0) + 1}.mp4"
     out_id, out_link = drive.upload(out, name, config.DRIVE_OUTPUT_FOLDER_ID, description=job["product_link"] or "")
