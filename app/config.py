@@ -71,6 +71,7 @@ THUMB_ENABLED = _bool("THUMB_ENABLED", "1")
 MUSIC_ENABLED = _bool("MUSIC_ENABLED", "0")
 FLIP_ENABLED = _bool("FLIP_ENABLED", "0")
 SHOPEE_SHORT_DOMAIN = _get("SHOPEE_SHORT_DOMAIN", "https://s.shopee.vn/")
+VIDEO_SPEED = max(0.5, min(2.0, float(_get("VIDEO_SPEED", "1.0"))))   # sub/long/nhac: 1.2 = 20% faster
 
 # --- Storage ---
 DATA_DIR = _get("DATA_DIR", "/data")
