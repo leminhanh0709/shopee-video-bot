@@ -31,7 +31,8 @@ CHU: dòng chữ ảnh bìa"""
 
 def _frame(src, t, plan):
     """Frame at t seconds with the foreign text blurred like in the video, fitted to 1080x1920."""
-    p = subprocess.run(["ffmpeg", "-loglevel", "error", "-ss", f"{t:.2f}", "-i", src, "-frames:v", "1",
+    seek = t * float(plan.get("speed") or 1.0)   # t is on the (maybe sped-up) video's timeline; src is the original
+    p = subprocess.run(["ffmpeg", "-loglevel", "error", "-ss", f"{seek:.2f}", "-i", src, "-frames:v", "1",
                         "-f", "image2pipe", "-vcodec", "png", "pipe:1"], capture_output=True, check=True)
     im = Image.open(io.BytesIO(p.stdout)).convert("RGB")
     w, h = im.size
