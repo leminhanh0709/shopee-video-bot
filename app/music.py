@@ -17,7 +17,7 @@ def mode_from_name(name):
     """'video_nhac_xxx' -> music, 'video_sub_xxx' -> sub, 'video_long_xxx' -> dub, 'video_voice_xxx' -> voice, nothing -> voice."""
     for t in drive.name_tokens(name):
         if t.lower() in drive.MODE_WORDS:
-            return {"nhac": "music", "sub": "sub", "long": "dub"}.get(t.lower(), "voice")
+            return {"nhac": "music", "sub": "sub", "long": "dub", "goc": "plain"}.get(t.lower(), "voice")
     return "voice"
 
 
