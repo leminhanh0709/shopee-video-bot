@@ -7,7 +7,7 @@ import threading
 import time
 import traceback
 
-from . import claude_script, config, db, drive, dub, facebook, listen, music, render, textdetect, thumb, vietsub, telegram_bot as tg
+from . import claude_script, config, db, drive, dub, facebook, listen, music, plain, render, textdetect, thumb, vietsub, telegram_bot as tg
 
 URL_RE = re.compile(r"https?://\S+")
 
@@ -303,6 +303,39 @@ def process_music(job):
     log(jid, "sent for approval (music)")
 
 
+def process_plain(job):
+    """'goc' mode: original sound kept, picture lightly varied, no text hiding, no AI except the thumbnail."""
+    jid = job["id"]
+    db.update(jid, status="processing", attempts=(job["attempts"] or 0) + 1)
+    d = job_dir(jid)
+    src = os.path.join(d, "src.mp4")
+    tg.send_text(f"⏳ Bắt đầu làm video #{jid} ({job['name']}) – chế độ gốc (chỉ chỉnh nhẹ hình). Khoảng 3–6 phút.")
+    fetch_src(job, src)
+    previous = json.loads(job["script_json"]) if job.get("script_json") else None
+    spd = float((previous or {}).get("speed", config.VIDEO_SPEED))
+    vsrc = fast_src(job, src, spd)
+    plan = {"mode": "plain", "end_cut": claude_script.probe_duration(vsrc), "text_bands": [],
+            "flip_safe": True, "speed": spd}              # flip still only when FLIP_ENABLED=1
+    if previous:
+        plan["post_caption"] = previous.get("post_caption", "")
+    step(job, "chỉnh nhẹ hình")
+    out = os.path.join(d, "final.mp4")
+    plain.render_video(vsrc, plan, scratch(jid), out, seed=jid * 100 + (job["attempts"] or 0))
+    name = re.sub(r"\.[A-Za-z0-9]+$", "", job["name"]) + f"__goc_v{(job['attempts'] or 0) + 1}.mp4"
+    out_id, out_link = drive.upload(out, name, config.DRIVE_OUTPUT_FOLDER_ID, description=job["product_link"] or "")
+    try:
+        drive.move(job["drive_file_id"], config.DRIVE_SOURCE_DONE_FOLDER_ID)
+    except Exception as e:
+        log(jid, "move source failed (ignored):", e)
+    send_preview(job, out, d, out_link)
+    msg = tg.send_text(plain.caption(job, plan), markup=plain.buttons(jid))
+    send_thumb(job, plan, src, d)
+    db.update(jid, status="waiting_approval", script=plan, output_path=out, output_drive_id=out_id,
+              tg_message_id=msg["message_id"] if msg else None, rewrite_note=None, error=None)
+    CURRENT.update(job=None, step="")
+    log(jid, "sent for approval (plain)")
+
+
 RENDER = "__render__"            # rewrite_note value: the owner approved the translation -> make the video
 
 
@@ -424,6 +457,8 @@ def process(job):
             return process_sub(job)
         if job.get("mode") == "dub":
             return process_sub(job, kind="dub")
+        if job.get("mode") == "plain":
+            return process_plain(job)
         return process_voice(job)
     finally:
         tidy(job_dir(job["id"]))                    # success or failure: drop the big temporary files
@@ -558,6 +593,8 @@ def _buttons(job):
         return text_buttons(job["id"])
     if job.get("mode") == "dub":
         return dub.buttons(job["id"])
+    if job.get("mode") == "plain":
+        return plain.buttons(job["id"])
     return vietsub.buttons(job["id"]) if job.get("mode") == "sub" else tg.buttons(job["id"])
 
 
@@ -695,8 +732,8 @@ def handle_message(msg):
         links = links[:drive.MAX_LINKS]
         db.update(job["id"], product_link="\n".join(links))
         tg.send_text(f"🔗 Đã gắn {len(links)} link cho #{job['id']}. Bấm Duyệt để đăng.", reply_to=job["tg_message_id"])
-    elif job.get("mode") == "music" and job["status"] == "waiting_approval":
-        # music videos have no AI caption: the owner's reply text becomes the Facebook caption
+    elif job.get("mode") in ("music", "plain") and job["status"] == "waiting_approval":
+        # music / goc videos have no AI caption: the owner's reply text becomes the Facebook caption
         plan = json.loads(job["script_json"])
         plan["post_caption"] = text
         db.update(job["id"], script=plan)
